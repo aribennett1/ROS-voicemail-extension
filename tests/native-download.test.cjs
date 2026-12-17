@@ -2,16 +2,16 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
-function worker(store = {}) {
+function worker(store = {}, environment = {}) {
   let messageListener, listener;
   const chrome = {
     runtime:{id:'ros',onMessage:{addListener(fn){messageListener=fn;}}},
     storage:{session:{async get(){return structuredClone(store);},async set(value){Object.assign(store,structuredClone(value));}}},
     downloads:{onDeterminingFilename:{addListener(fn){listener=fn;}}}
   };
-  vm.runInNewContext(fs.readFileSync(require.resolve('../background.js'),'utf8'), {chrome,URL,Date,console});
+  vm.runInNewContext(fs.readFileSync(require.resolve('../background.js'),'utf8'), {chrome,URL,Date,console,TextEncoder,setTimeout,clearTimeout,...environment});
   return {
-    store,
+    store, runtime: chrome.runtime,
     arm(phone='18482221749', url='https://mail.google.com/mail/u/3/', id='ros') {
       return new Promise(resolve => messageListener({type:'arm-native-voicemail',phone},{id,tab:{id:1},url},resolve));
     },
@@ -60,4 +60,23 @@ test('repeat clicks for the same caller both rename',async()=>{
 test('attachment URL is used when Gmail omits the referrer',async()=>{
   const w=worker();await w.arm();
   assert.equal((await w.run({...item,referrer:''})).filename,'Voicemail - 18482221749.wav');
+});
+
+test('missing companion and invalid filenames let downloads continue',async()=>{
+  const lecture={byExtensionId:'ta',byExtensionName:'TorahAnytime Audio Downloader',url:'https://example.com/hash.mp3',filename:'hash.mp3'};
+  const w=worker();
+  for(const filename of [undefined,'','../unsafe.mp3','folder/file.mp3','a'.repeat(256)]) {
+    w.runtime.sendMessage=async()=>({filename});
+    assert.equal(await w.run(lecture),undefined);
+  }
+  w.runtime.sendMessage=async()=>{throw new Error('No receiver');};
+  assert.equal(await w.run(lecture),undefined);
+});
+test('unresponsive companion times out without holding the download',async()=>{
+  let timeout;
+  const w=worker({}, {setTimeout(fn){timeout=fn;return 1;},clearTimeout(){}});
+  w.runtime.sendMessage=()=>new Promise(()=>{});
+  const result=w.run({byExtensionId:'ta',byExtensionName:'TorahAnytime Audio Downloader',url:'https://example.com/hash.mp3'});
+  timeout();
+  assert.equal(await result,undefined);
 });

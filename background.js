@@ -18,7 +18,36 @@ function sourceURL(raw) {
   } catch {}
   return null;
 }
+// A single listener avoids Chrome arbitrating even empty suggestions from two
+// extensions. Ask the download's creator for its persisted lecture filename.
+function lectureFilename(item, suggest) {
+  let finished = false;
+  const finish = filename => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    if (typeof filename === "string" && filename &&
+        !/[\\/\x00-\x1f]/.test(filename) && filename !== "." && filename !== ".." &&
+        new TextEncoder().encode(filename).length <= 255) {
+      suggest({ filename, conflictAction: "uniquify" });
+    } else {
+      suggest();
+    }
+  };
+  const timer = setTimeout(() => finish(), 3000);
+  try {
+    chrome.runtime.sendMessage(item.byExtensionId,
+      { type: "torahanytime-filename-v1", url: item.url })
+      .then(response => finish(response?.filename), () => finish());
+  } catch {
+    finish();
+  }
+}
 chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+  if (item.byExtensionId && item.byExtensionName === "TorahAnytime Audio Downloader") {
+    lectureFilename(item, suggest);
+    return true;
+  }
   const basename = item.filename.split(/[\\/]/).pop();
   const source = sourceURL(item.referrer) || (!item.referrer && sourceURL(item.finalUrl || item.url));
   // Leave downloads created by other extensions to their own filename listeners.
