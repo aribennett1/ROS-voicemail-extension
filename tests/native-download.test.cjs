@@ -2,58 +2,62 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
-function worker() {
-  let messageListener, listener, timer;
+function worker(store = {}) {
+  let messageListener, listener;
   const chrome = {
     runtime:{id:'ros',onMessage:{addListener(fn){messageListener=fn;}}},
-    downloads:{onDeterminingFilename:{
-      addListener(fn){listener=fn;}, removeListener(fn){if(listener===fn)listener=null;},hasListener(fn){return listener===fn;}
-    }}
+    storage:{session:{async get(){return structuredClone(store);},async set(value){Object.assign(store,structuredClone(value));}}},
+    downloads:{onDeterminingFilename:{addListener(fn){listener=fn;}}}
   };
-  vm.runInNewContext(fs.readFileSync(require.resolve('../background.js'),'utf8'), {
-    chrome,URL,setTimeout(fn){timer=fn;},clearTimeout(){timer=null;},Date
-  });
+  vm.runInNewContext(fs.readFileSync(require.resolve('../background.js'),'utf8'), {chrome,URL,Date,console});
   return {
-    active:()=>!!listener,
+    store,
     arm(phone='18482221749', url='https://mail.google.com/mail/u/3/', id='ros') {
-      let reply; messageListener({type:'arm-native-voicemail',phone},{id,tab:{id:1},url},r=>reply=r); return reply;
+      return new Promise(resolve => messageListener({type:'arm-native-voicemail',phone},{id,tab:{id:1},url},resolve));
     },
-    run(item) {const calls=[]; const result=listener?.(item,value=>calls.push(value)); return {calls,result};},
-    expire(){const original=Date.now; Date.now=()=>original()+31000; try{timer();}finally{Date.now=original;}}
+    run(item) {return new Promise(resolve=>listener(item,value=>resolve(value)));}
   };
 }
 const item = {filename:'voicemail.wav',url:'https://mail-attachment.googleusercontent.com/attachment/file',referrer:'https://mail.google.com/mail/u/3/'};
-test('no permanent listener; arm, rename once, then unregister',()=>{
-  const w=worker(); assert.equal(w.active(),false);
-  assert.equal(w.arm().ok,true); assert.equal(w.active(),true);
-  const {calls}=w.run(item);
-  assert.equal(calls.length,1);
-  assert.equal(calls[0].filename,'Voicemail - 18482221749.wav');
-  assert.equal(calls[0].conflictAction,'uniquify');
-  assert.equal(w.active(),false);
+test('arm, rename once, then pass subsequent downloads through',async()=>{
+  const w=worker();
+  assert.equal((await w.arm()).ok,true);
+  const result=await w.run(item);
+  assert.equal(result.filename,'Voicemail - 18482221749.wav');
+  assert.equal(result.conflictAction,'uniquify');
+  assert.equal(await w.run(item),undefined);
 });
-test('TorahAnytime download never receives an empty filename suggestion',()=>{
-  const w=worker(); w.arm();
-  const result=w.run({...item,byExtensionId:'torah-anytime',filename:'lecture.mp3'});
-  assert.equal(result.calls.length,0);
-  assert.equal(result.result,true); // Suppress the binding's automatic suggest().
-  assert.equal(w.run(item).calls[0].filename,'Voicemail - 18482221749.wav');
-});
-test('other origins and accounts are declined without suggesting a filename',()=>{
-  for(const change of [{filename:'report.pdf'},{referrer:'https://example.com/'},{referrer:'https://mail.google.com/mail/u/0/'}]) {
-    const w=worker();w.arm();const result=w.run({...item,...change});
-    assert.equal(result.calls.length,0);assert.equal(result.result,true);
+test('unrelated downloads finish without a filename override or consuming the intent',async()=>{
+  for(const change of [{byExtensionId:'torah-anytime',filename:'lecture.mp3'},{filename:'report.pdf'},{referrer:'https://example.com/'},{referrer:'https://mail.google.com/mail/u/0/'}]) {
+    const w=worker();await w.arm();
+    assert.equal(await w.run({...item,...change}),undefined);
+    assert.equal((await w.run(item)).filename,'Voicemail - 18482221749.wav');
   }
 });
-test('expired intents remove listener and invalid requests cannot arm it',()=>{
-  const w=worker();
-  assert.equal(w.arm('../bad').ok,false);
-  assert.equal(w.arm('18482221749','https://evil.com/').ok,false);
-  assert.equal(w.arm('18482221749','https://mail.google.com/','foreign').ok,false);
-  assert.equal(w.active(),false);
-  w.arm();w.expire();assert.equal(w.active(),false);
+test('pending renames survive a service worker restart',async()=>{
+  const w=worker();await w.arm();
+  const restarted=worker(w.store);
+  assert.equal((await restarted.run(item)).filename,'Voicemail - 18482221749.wav');
 });
-test('ambiguous simultaneous voicemail intents are not guessed',()=>{
-  const w=worker();w.arm();w.arm('12125551234');
-  assert.equal(w.run(item).calls.length,0);
+test('expired intents and invalid requests do not rename files',async()=>{
+  const w=worker();
+  assert.equal((await w.arm('../bad')).ok,false);
+  assert.equal((await w.arm('18482221749','https://evil.com/')).ok,false);
+  assert.equal((await w.arm('18482221749','https://mail.google.com/','foreign')).ok,false);
+  await w.arm();w.store.voicemailIntents[0].expires=0;
+  assert.equal(await w.run(item),undefined);
+});
+test('ambiguous simultaneous voicemail intents are not guessed',async()=>{
+  const w=worker();await w.arm();await w.arm('12125551234');
+  assert.equal(await w.run(item),undefined);
+});
+test('repeat clicks for the same caller both rename',async()=>{
+  const w=worker();await Promise.all([w.arm(),w.arm()]);
+  const results=await Promise.all([w.run(item),w.run(item)]);
+  assert.equal(results.length,2);
+  for(const result of results) assert.equal(result.filename,'Voicemail - 18482221749.wav');
+});
+test('attachment URL is used when Gmail omits the referrer',async()=>{
+  const w=worker();await w.arm();
+  assert.equal((await w.run({...item,referrer:''})).filename,'Voicemail - 18482221749.wav');
 });

@@ -1,51 +1,61 @@
-// Register only while a Gmail download is pending. A permanent no-op filename
-// listener can compete with other extensions in Chrome (even suggest() is not
-// reliably neutral). Removing a listener releases Chrome's pending determiner.
-let pending = [];
-let expiryTimer;
-function disarm() {
-  chrome.downloads.onDeterminingFilename.removeListener(determineFilename);
+// Register synchronously so Chrome can wake the worker for delayed downloads.
+// Session storage preserves pending clicks when the service worker stops.
+const INTENT_KEY = "voicemailIntents";
+let operations = Promise.resolve();
+function serialize(action) {
+  const result = operations.then(action);
+  operations = result.catch(() => {});
+  return result;
 }
-function refresh() {
-  clearTimeout(expiryTimer);
-  pending = pending.filter(intent => intent.expires > Date.now());
-  if (!pending.length) { disarm(); return; }
-  if (!chrome.downloads.onDeterminingFilename.hasListener(determineFilename)) {
-    chrome.downloads.onDeterminingFilename.addListener(determineFilename);
-  }
-  expiryTimer = setTimeout(refresh, Math.max(1, Math.min(...pending.map(intent => intent.expires)) - Date.now()));
+async function loadPending() {
+  const stored = await chrome.storage.session.get(INTENT_KEY);
+  return (stored[INTENT_KEY] || []).filter(intent => intent.expires > Date.now());
 }
-function decline() {
-  // Do not call suggest() or implicitly let Chrome call it. Unregistering
-  // releases this determiner without submitting an empty filename override.
-  disarm();
-  refresh();
-  return true;
-}
-function determineFilename(item, suggest) {
-  const basename = item.filename.split(/[\\/]/).pop();
-  if (item.byExtensionId || !/^voicemail(?: \(\d+\))?\.wav$/i.test(basename)) return decline();
-  let source;
+function sourceURL(raw) {
   try {
-    source = new URL(item.referrer || item.url);
-    if (source.protocol !== "https:" || !["mail.google.com", "mail-attachment.googleusercontent.com"].includes(source.hostname)) return decline();
-  } catch { return decline(); }
-  const account = source.pathname.match(/\/u\/\d+\//)?.[0];
-  const matches = pending.filter(intent => intent.expires > Date.now() && (!account || intent.account === account));
-  if (matches.length !== 1) return decline();
-  const intent = matches[0];
-  pending = pending.filter(candidate => candidate !== intent);
-  suggest({ filename: `Voicemail - ${intent.phone}.wav`, conflictAction: "uniquify" });
-  refresh();
+    const url = new URL(raw);
+    if (url.protocol === "https:" && ["mail.google.com", "mail-attachment.googleusercontent.com"].includes(url.hostname)) return url;
+  } catch {}
+  return null;
 }
+chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+  const basename = item.filename.split(/[\\/]/).pop();
+  const source = sourceURL(item.referrer) || (!item.referrer && sourceURL(item.finalUrl || item.url));
+  if (item.byExtensionId || !/^voicemail(?: \(\d+\))?\.wav$/i.test(basename) || !source) {
+    suggest();
+    return;
+  }
+  serialize(async () => {
+    const pending = await loadPending();
+    const account = source.pathname.match(/\/u\/\d+\//)?.[0];
+    const matches = pending.filter(intent => !account || intent.account === account);
+    // Repeated clicks for one caller are safe; different callers are ambiguous.
+    if (!matches.length || new Set(matches.map(intent => intent.phone)).size !== 1) {
+      suggest();
+      return;
+    }
+    const intent = matches[0];
+    await chrome.storage.session.set({ [INTENT_KEY]: pending.filter(candidate => candidate !== intent) });
+    suggest({ filename: `Voicemail - ${intent.phone}.wav`, conflictAction: "uniquify" });
+  }).catch(error => {
+    console.warn("Voicemail naming failed", error);
+    suggest();
+  });
+  return true;
+});
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (message?.type !== "arm-native-voicemail") return;
   try {
     if (sender.id !== chrome.runtime.id || !sender.tab || new URL(sender.url).origin !== "https://mail.google.com" || !/^\d{7,15}$/.test(message.phone)) {
       throw new Error("Open the voicemail in Gmail first.");
     }
-    pending.push({ phone: message.phone, account: new URL(sender.url).pathname.match(/\/u\/\d+\//)?.[0], expires: Date.now() + 30000 });
-    refresh();
-    reply({ ok: true });
+    const account = new URL(sender.url).pathname.match(/\/u\/\d+\//)?.[0];
+    serialize(async () => {
+      const pending = await loadPending();
+      pending.push({ phone: message.phone, account, expires: Date.now() + 120000 });
+      await chrome.storage.session.set({ [INTENT_KEY]: pending });
+      reply({ ok: true });
+    }).catch(error => reply({ ok: false, error: error.message }));
+    return true;
   } catch (error) { reply({ ok: false, error: error.message }); }
 });

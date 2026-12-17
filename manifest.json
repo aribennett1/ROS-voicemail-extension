@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
   "name": "ROS Voicemail Downloader",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Save Gmail voicemail attachments with the caller's phone number.",
   "permissions": [
-    "downloads"
+    "downloads",
+    "storage"
   ],
   "background": {
     "service_worker": "background.js"

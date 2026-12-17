@@ -69,6 +69,9 @@
     // Wait for the worker to register before Gmail starts the download.
     const route = location.href;
     Promise.resolve(registration)
+      .then(response => {
+        if (!response?.ok) throw new Error(response?.error || "Worker could not register the voicemail.");
+      })
       .catch(registrationFailed)
       .finally(() => {
         if (!control.isConnected || location.href !== route) return;
