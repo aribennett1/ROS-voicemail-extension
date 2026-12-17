@@ -21,6 +21,7 @@ function sourceURL(raw) {
 chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
   const basename = item.filename.split(/[\\/]/).pop();
   const source = sourceURL(item.referrer) || (!item.referrer && sourceURL(item.finalUrl || item.url));
+  // Leave downloads created by other extensions to their own filename listeners.
   if (item.byExtensionId || !/^voicemail(?: \(\d+\))?\.wav$/i.test(basename) || !source) {
     suggest();
     return;
